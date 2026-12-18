@@ -1,6 +1,6 @@
 import { AlertTriangle, Check, Cpu, Download, Loader2 } from 'lucide-react';
-import { loadDepthModel } from '../services/ai/depthClient';
-import { DEPTH_MODEL_LABEL } from '../services/ai/modelConfig';
+import { loadModels } from '../services/ai/sceneClient';
+import { MODELS_LABEL } from '../services/ai/modelConfig';
 import { useModelStatus } from '../hooks/useModelStatus';
 
 const deviceName = (d: string | null) => (d === 'webgpu' ? 'WebGPU' : 'CPU');
@@ -25,39 +25,39 @@ export function ModelStatusChip() {
       if (s.cached) {
         text = 'IA en caché';
         short = 'IA';
-        tip = `${DEPTH_MODEL_LABEL} ya está guardado en este navegador. No se volverá a descargar.`;
+        tip = `${MODELS_LABEL} ya están guardados en este navegador. No se volverán a descargar.`;
       } else {
         icon = <Download className="h-3.5 w-3.5" strokeWidth={1.75} />;
         text = `Descargar IA · ${s.sizeMB} MB`;
         short = `${s.sizeMB} MB`;
-        tip = `Descarga ${DEPTH_MODEL_LABEL} (${s.sizeMB} MB) una sola vez. Queda guardado en este navegador y se ejecuta en tu equipo. Tus fotos nunca se suben.`;
+        tip = `Descarga ${MODELS_LABEL} (${s.sizeMB} MB) una sola vez. Quedan guardados en este navegador y se ejecutan en tu equipo. Tus fotos nunca se suben.`;
       }
       break;
     case 'downloading':
       icon = <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />;
       text = `Descargando IA · ${pct}%`;
       short = `${pct}%`;
-      tip = 'Descarga única del modelo. Después funcionará sin conexión.';
+      tip = 'Descarga única de los modelos. Después funcionará sin conexión.';
       tone = 'text-amber';
       break;
     case 'loading':
       icon = <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />;
       text = 'Cargando IA…';
       short = 'IA';
-      tip = 'Inicializando el modelo desde la caché local.';
+      tip = 'Inicializando los modelos desde la caché local.';
       break;
     case 'ready':
       icon = <Check className="h-3.5 w-3.5" strokeWidth={2} />;
       text = `IA lista · ${deviceName(s.device)}`;
       short = 'IA';
-      tip = `${DEPTH_MODEL_LABEL} cargado en ${deviceName(s.device)}. Todo se procesa en este equipo.`;
+      tip = `${MODELS_LABEL} cargados en ${deviceName(s.device)}. Todo se procesa en este equipo.`;
       tone = 'text-ink';
       break;
     default:
       icon = <AlertTriangle className="h-3.5 w-3.5" strokeWidth={1.75} />;
       text = 'IA no disponible';
       short = 'IA';
-      tip = `No se pudo cargar el modelo (${s.error ?? 'error desconocido'}). Se usará el modo básico. Haz clic para reintentar.`;
+      tip = `No se pudieron cargar los modelos (${s.error ?? 'error desconocido'}). Se usará el modo básico. Haz clic para reintentar.`;
       tone = 'text-amber';
   }
 
@@ -66,7 +66,7 @@ export function ModelStatusChip() {
       <button
         type="button"
         disabled={!canClick}
-        onClick={() => void loadDepthModel().catch(() => undefined)}
+        onClick={() => void loadModels().catch(() => undefined)}
         aria-label={text}
         className={[
           'relative flex items-center gap-1.5 overflow-hidden rounded-full border border-line bg-surface px-3 py-1.5 text-xs font-medium transition-colors duration-200',

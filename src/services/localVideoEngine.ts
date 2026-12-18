@@ -5,23 +5,23 @@
  * resultado es un Blob servido con `URL.createObjectURL`.
  *
  * Pipeline:
- *   1. IA local — Depth Anything V2 (ONNX, WebGPU o WASM en un Web Worker)
- *      estima la profundidad de la foto. El modelo se descarga una sola vez
- *      desde Hugging Face y queda en la caché del navegador.
- *   2. Render 3D — un shader WebGL2 mueve una cámara virtual sobre la foto
- *      con paralaje y oclusión reales según el prompt (acercar, órbita,
- *      travelling, viento…).
+ *   1. IA local — MODNet recorta a la persona (si no hay persona, Depth
+ *      Anything V2 estima la profundidad), en un Web Worker con WebGPU o WASM.
+ *      Los modelos se descargan una sola vez y quedan en la caché del navegador.
+ *   2. Capas 2.5D — sujeto y fondo (con el hueco rellenado) se mueven como
+ *      bloques rígidos a distinta velocidad: paralaje sin deformar la foto.
  *   3. Codificación — `MediaRecorder` graba el lienzo a WebM / MP4.
  *
  * Si WebGL2 o el modelo no están disponibles, se usa un render 2D de respaldo.
  * Para conectar un modelo generativo (p. ej. image-to-video) basta con
  * reemplazar el cuerpo de `generateLocalVideo` respetando su firma.
  */
-import { estimateDepth, hasCachedDepth, loadDepthModel, modelStatusStore, type DepthMap } from './ai/depthClient';
-import { DEPTH_MODEL_LABEL, type AiDevice } from './ai/modelConfig';
+import { analyzeScene, hasCachedAnalysis, loadModels, modelStatusStore, type SceneAnalysis } from './ai/sceneClient';
+import { MODELS, type AiDevice } from './ai/modelConfig';
 import { FlatRenderer } from './render/flatRenderer';
 import { planMotion, sampleMotion } from './render/motionPlan';
-import { ParallaxRenderer, depthPercentile, prepareDepth } from './render/parallaxRenderer';
+import { buildLayers } from './render/layers';
+import { ParallaxRenderer } from './render/parallaxRenderer';
 
 export type ProgressCallback = (progress: number, status: string) => void;
 
@@ -51,6 +51,7 @@ const MAX_LONG_SIDE = 1280;
 
 const STATUS = {
   read: 'Leyendo la foto en memoria local…',
+  person: 'Detectando a la persona con IA local…',
   depth: 'Analizando profundidad con IA local…',
   prepare: 'Preparando fotogramas localmente…',
   motion: 'Aplicando movimiento 3D…',
@@ -111,44 +112,47 @@ function creep(from: number, to: number, onTick: (p: number) => void, expectedMs
 }
 
 /* ------------------------------------------------------------------------ */
-/* IA: profundidad                                                           */
+/* IA: análisis de la escena (persona / profundidad)                         */
 /* ------------------------------------------------------------------------ */
 
-async function computeDepth(
+async function computeScene(
   file: File,
   report: (p: number, status: string) => void,
   signal?: AbortSignal,
-): Promise<{ depth: DepthMap; device: AiDevice }> {
+): Promise<{ scene: SceneAnalysis; device: AiDevice }> {
   const needsLoad = modelStatusStore.getSnapshot().phase !== 'ready';
-  const alreadyDepth = hasCachedDepth(file);
+  const already = hasCachedAnalysis(file);
 
   // Reparto de la barra: descarga (si hace falta) + inferencia.
   let device: AiDevice;
   if (needsLoad) {
     const cached = modelStatusStore.getSnapshot().cached;
-    report(0, cached ? 'Cargando modelo de IA desde la caché…' : 'Descargando modelo de IA (solo la primera vez)…');
-    device = await loadDepthModel((loaded, total) => {
+    report(0, cached ? 'Cargando modelos de IA desde la caché…' : 'Descargando modelos de IA (solo la primera vez)…');
+    device = await loadModels((loaded, total) => {
       if (signal?.aborted || total === 0) return;
       const frac = loaded / total;
       const label = modelStatusStore.getSnapshot().cached
-        ? 'Cargando modelo de IA desde la caché…'
+        ? 'Cargando modelos de IA desde la caché…'
         : frac >= 1
-          ? 'Inicializando modelo de IA…'
-          : `Descargando modelo de IA (solo la primera vez)… ${mb(loaded)} / ${mb(total)} MB`;
-      report(0.75 * frac, label);
+          ? 'Inicializando modelos de IA…'
+          : `Descargando modelos de IA (solo la primera vez)… ${mb(loaded)} / ${mb(total)} MB`;
+      report(0.7 * frac, label);
     });
   } else {
     device = modelStatusStore.getSnapshot().device ?? 'wasm';
   }
   throwIfAborted(signal);
 
-  const base = needsLoad ? 0.75 : 0;
-  report(base, STATUS.depth);
-  const stop = alreadyDepth ? () => undefined : creep(base, 1, (p) => report(p, STATUS.depth), device === 'webgpu' ? 900 : 2500);
+  const base = needsLoad ? 0.7 : 0;
+  let label: string = STATUS.person;
+  report(base, label);
+  const stop = already ? () => undefined : creep(base, 1, (p) => report(p, label), device === 'webgpu' ? 900 : 2500);
   try {
-    const depth = await estimateDepth(file);
+    const scene = await analyzeScene(file, (stage) => {
+      label = stage === 'matte' ? STATUS.person : STATUS.depth;
+    });
     throwIfAborted(signal);
-    return { depth, device };
+    return { scene, device };
   } finally {
     stop();
   }
@@ -191,16 +195,16 @@ export async function generateLocalVideo(
   // 2 · IA (profundidad) — ocupa el primer tramo de la barra --------------
   const aiShare = 0.4;
   let renderer: ParallaxRenderer | FlatRenderer | null = null;
-  let focus = 0.35;
   let info: EngineInfo = { mode: 'basic', label: 'Modo básico 2D', effects: plan.summary };
 
   if (!disableAi && ParallaxRenderer.isSupported()) {
     try {
-      const { depth, device } = await computeDepth(imageFile, (p, s) => onProgress(p * aiShare, s), signal);
-      const prepared = prepareDepth(depth);
-      focus = depthPercentile(prepared, 0.3);
-      renderer = new ParallaxRenderer(canvas, image, prepared);
-      info = { mode: 'ai-depth', device, label: `${DEPTH_MODEL_LABEL} · ${device === 'webgpu' ? 'WebGPU' : 'CPU'}`, effects: plan.summary };
+      const { scene, device } = await computeScene(imageFile, (p, s) => onProgress(p * aiShare, s), signal);
+      onProgress(aiShare * 0.97, 'Separando sujeto y fondo…');
+      const layers = buildLayers(image, scene);
+      renderer = new ParallaxRenderer(canvas, image, layers);
+      const model = scene.matte ? MODELS.matte.label : MODELS.depth.label;
+      info = { mode: 'ai-depth', device, label: `${model} · ${device === 'webgpu' ? 'WebGPU' : 'CPU'}`, effects: plan.summary };
     } catch (err) {
       if (isAbort(err) || signal?.aborted) {
         image.close();
@@ -212,8 +216,7 @@ export async function generateLocalVideo(
   renderer ??= new FlatRenderer(canvas, image);
   onEngine?.(info);
 
-  const durationSec = durationMs / 1000;
-  const first = sampleMotion(plan, 0, durationSec, focus);
+  const first = sampleMotion(plan, 0);
   renderer.render(first.cam, first.fx);
   onProgress(aiShare, STATUS.prepare);
 
@@ -243,7 +246,7 @@ export async function generateLocalVideo(
           return;
         }
         const t = clamp01((performance.now() - start) / durationMs);
-        const { cam, fx } = sampleMotion(plan, t, durationSec, focus);
+        const { cam, fx } = sampleMotion(plan, t);
         active.render(cam, fx);
         const status = t < 0.25 ? STATUS.prepare : t < 0.8 ? STATUS.motion : STATUS.light;
         onProgress(aiShare + renderShare * t, status);

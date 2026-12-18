@@ -21,14 +21,12 @@ export class FlatRenderer {
     const { ctx } = this;
     const { width: w, height: h } = this.canvas;
     const scale = cam.zoom * (1 + cam.dolly * 0.3) * (1 + fx.breathe * 0.5);
-    const sway = fx.wind ? Math.sin(fx.time * 2.4) * fx.wind * 2 : 0;
 
     ctx.save();
     ctx.fillStyle = '#0F0F11';
     ctx.fillRect(0, 0, w, h);
-    ctx.translate(w / 2 + cam.tx * 0.5 * w, h / 2 + cam.ty * 0.5 * h);
-    ctx.rotate(sway);
-    ctx.scale(scale * (1 + Math.abs(sway) * 4), scale * (1 + Math.abs(sway) * 4));
+    ctx.translate(w / 2 + (cam.tx * 0.5 + fx.sway[0]) * w, h / 2 + (cam.ty * 0.5 + fx.sway[1]) * h);
+    ctx.scale(scale, scale);
     ctx.drawImage(this.image, -w / 2, -h / 2, w, h);
     ctx.restore();
 

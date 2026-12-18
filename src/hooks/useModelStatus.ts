@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from 'react';
-import { modelStatusStore, refreshModelStatus } from '../services/ai/depthClient';
+import { modelStatusStore, refreshModelStatus } from '../services/ai/sceneClient';
 
 export function useModelStatus() {
   const status = useSyncExternalStore(modelStatusStore.subscribe, modelStatusStore.getSnapshot);

@@ -1,16 +1,17 @@
 /**
- * Cliente del modelo de profundidad (hilo principal).
- * Gestiona el worker, el estado de descarga/caché y una caché en memoria de
- * mapas de profundidad por foto (para que "Regenerar" sea instantáneo).
+ * Cliente de los modelos de IA (hilo principal).
+ * Gestiona el worker, el estado de descarga/caché y una caché en memoria del
+ * análisis de cada foto (para que "Regenerar" sea instantáneo).
  */
-import { DEPTH_VARIANTS, MODEL_CACHE_NAME, modelFileUrl, type AiDevice } from './modelConfig';
-import type { WorkerRequest, WorkerResponse } from './protocol';
+import { MODEL_CACHE_NAME, modelFileUrls, totalSizeMB, type AiDevice } from './modelConfig';
+import type { FloatMap, WorkerRequest, WorkerResponse } from './protocol';
 
-export interface DepthMap {
-  /** Profundidad relativa en coma flotante: mayor = más cerca. */
-  data: Float32Array;
-  width: number;
-  height: number;
+export type { FloatMap };
+
+/** Resultado del análisis: recorte de persona o, si no la hay, profundidad. */
+export interface SceneAnalysis {
+  matte: FloatMap | null;
+  depth: FloatMap | null;
 }
 
 export type ModelPhase = 'checking' | 'idle' | 'downloading' | 'loading' | 'ready' | 'error';
@@ -26,8 +27,8 @@ export interface ModelStatus {
   error?: string;
 }
 
-// El modelo trabaja a ~518 px; reducir antes acelera el preprocesado en móviles.
-const DEPTH_INPUT_MAX_SIDE = 640;
+// Los modelos trabajan a ~512 px; reducir antes acelera el preprocesado en móviles.
+const ANALYSIS_MAX_SIDE = 640;
 
 /* ---------------------------- store de estado ---------------------------- */
 
@@ -68,50 +69,59 @@ async function isCached(device: AiDevice): Promise<boolean> {
   if (typeof caches === 'undefined') return false;
   try {
     const cache = await caches.open(MODEL_CACHE_NAME);
-    return !!(await cache.match(modelFileUrl(DEPTH_VARIANTS[device].file)));
+    const hits = await Promise.all(modelFileUrls(device).map((u) => cache.match(u)));
+    return hits.every(Boolean);
   } catch {
     return false;
   }
 }
 
-/** Consulta inicial: ¿qué dispositivo usaremos y está el modelo ya en caché? */
+/** Consulta inicial: ¿qué dispositivo usaremos y están los modelos en caché? */
 export async function refreshModelStatus() {
   const device = await detectDevice();
   const cached = await isCached(device);
-  if (status.phase === 'checking') {
-    setStatus({ phase: 'idle', device, cached, sizeMB: DEPTH_VARIANTS[device].sizeMB });
-  } else {
-    setStatus({ device, cached, sizeMB: DEPTH_VARIANTS[device].sizeMB });
-  }
+  setStatus({ ...(status.phase === 'checking' ? { phase: 'idle' as const } : {}), device, cached, sizeMB: totalSizeMB(device) });
 }
 
 /* -------------------------------- worker --------------------------------- */
 
+type StageListener = (stage: 'matte' | 'depth') => void;
+
 let worker: Worker | null = null;
 let nextId = 1;
-const pending = new Map<number, { resolve: (d: DepthMap) => void; reject: (e: Error) => void }>();
+const pending = new Map<number, { resolve: (s: SceneAnalysis) => void; reject: (e: Error) => void; onStage?: StageListener }>();
 let readyWaiters: Array<{ resolve: () => void; reject: (e: Error) => void }> = [];
 let downloadListener: ((loaded: number, total: number) => void) | null = null;
 
+function failAll(error: Error) {
+  pending.forEach((p) => p.reject(error));
+  pending.clear();
+  readyWaiters.forEach((w) => w.reject(error));
+  readyWaiters = [];
+  setStatus({ phase: 'error', error: error.message });
+}
+
 function getWorker(): Worker {
   if (worker) return worker;
-  worker = new Worker(new URL('./depth.worker.ts', import.meta.url), { type: 'module' });
+  worker = new Worker(new URL('./scene.worker.ts', import.meta.url), { type: 'module' });
   worker.onmessage = (ev: MessageEvent<WorkerResponse>) => {
     const msg = ev.data;
     switch (msg.type) {
-      case 'download': {
+      case 'download':
         // Se mantiene "downloading" hasta que el modelo esté listo (evita parpadeos).
         setStatus({ phase: status.cached ? 'loading' : 'downloading', loaded: msg.loaded, total: msg.total });
         downloadListener?.(msg.loaded, msg.total);
         break;
-      }
       case 'ready':
         setStatus({ phase: 'ready', device: msg.device, cached: true, error: undefined });
         readyWaiters.forEach((w) => w.resolve());
         readyWaiters = [];
         break;
-      case 'depth':
-        pending.get(msg.id)?.resolve({ data: msg.data, width: msg.width, height: msg.height });
+      case 'stage':
+        pending.get(msg.id)?.onStage?.(msg.stage);
+        break;
+      case 'scene':
+        pending.get(msg.id)?.resolve({ matte: msg.matte, depth: msg.depth });
         pending.delete(msg.id);
         break;
       case 'error': {
@@ -119,21 +129,15 @@ function getWorker(): Worker {
         if (msg.id !== undefined) {
           pending.get(msg.id)?.reject(error);
           pending.delete(msg.id);
+        } else {
+          failAll(error);
         }
-        readyWaiters.forEach((w) => w.reject(error));
-        readyWaiters = [];
-        setStatus({ phase: 'error', error: msg.message });
         break;
       }
     }
   };
   worker.onerror = (ev) => {
-    const error = new Error(ev.message || 'Error en el worker de IA');
-    pending.forEach((p) => p.reject(error));
-    pending.clear();
-    readyWaiters.forEach((w) => w.reject(error));
-    readyWaiters = [];
-    setStatus({ phase: 'error', error: error.message });
+    failAll(new Error(ev.message || 'Error en el worker de IA'));
     worker?.terminate();
     worker = null;
   };
@@ -144,22 +148,22 @@ function send(msg: WorkerRequest) {
   getWorker().postMessage(msg);
 }
 
-/** Pide al navegador que no borre la caché del modelo bajo presión de espacio. */
+/** Pide al navegador que no borre la caché de los modelos bajo presión de espacio. */
 function requestPersistentStorage() {
   navigator.storage?.persist?.().catch(() => undefined);
 }
 
 /**
- * Descarga (solo la primera vez) y carga el modelo. Si WebGPU falla al
+ * Descarga (solo la primera vez) y carga los modelos. Si WebGPU falla al
  * inicializar, reintenta automáticamente con WASM.
  */
-export async function loadDepthModel(onDownload?: (loaded: number, total: number) => void): Promise<AiDevice> {
+export async function loadModels(onDownload?: (loaded: number, total: number) => void): Promise<AiDevice> {
   const device = await detectDevice();
   if (status.phase === 'ready' && status.device) return status.device;
 
   downloadListener = onDownload ?? null;
   requestPersistentStorage();
-  setStatus({ phase: status.cached ? 'loading' : 'downloading', device, sizeMB: DEPTH_VARIANTS[device].sizeMB, error: undefined });
+  setStatus({ phase: status.cached ? 'loading' : 'downloading', device, sizeMB: totalSizeMB(device), error: undefined });
 
   const attempt = (d: AiDevice) =>
     new Promise<void>((resolve, reject) => {
@@ -172,10 +176,9 @@ export async function loadDepthModel(onDownload?: (loaded: number, total: number
     return device;
   } catch (err) {
     if (device !== 'webgpu') throw err;
-    // Fallback a CPU (WASM)
     devicePromise = Promise.resolve('wasm');
     const cached = await isCached('wasm');
-    setStatus({ phase: cached ? 'loading' : 'downloading', device: 'wasm', cached, sizeMB: DEPTH_VARIANTS.wasm.sizeMB });
+    setStatus({ phase: cached ? 'loading' : 'downloading', device: 'wasm', cached, sizeMB: totalSizeMB('wasm') });
     await attempt('wasm');
     return 'wasm';
   } finally {
@@ -183,22 +186,22 @@ export async function loadDepthModel(onDownload?: (loaded: number, total: number
   }
 }
 
-const depthCache = new WeakMap<File, DepthMap>();
+const analysisCache = new WeakMap<File, SceneAnalysis>();
 
-/** Estima el mapa de profundidad de la foto, 100 % en local. */
-export async function estimateDepth(file: File): Promise<DepthMap> {
-  const hit = depthCache.get(file);
+/** Analiza la foto (persona o profundidad), 100 % en local. */
+export async function analyzeScene(file: File, onStage?: StageListener): Promise<SceneAnalysis> {
+  const hit = analysisCache.get(file);
   if (hit) return hit;
-  const device = await loadDepthModel();
+  const device = await loadModels();
   const id = nextId++;
-  const depth = await new Promise<DepthMap>((resolve, reject) => {
-    pending.set(id, { resolve, reject });
-    send({ type: 'estimate', id, device, image: file, maxSide: DEPTH_INPUT_MAX_SIDE });
+  const scene = await new Promise<SceneAnalysis>((resolve, reject) => {
+    pending.set(id, { resolve, reject, onStage });
+    send({ type: 'analyze', id, device, image: file, maxSide: ANALYSIS_MAX_SIDE });
   });
-  depthCache.set(file, depth);
-  return depth;
+  analysisCache.set(file, scene);
+  return scene;
 }
 
-export function hasCachedDepth(file: File): boolean {
-  return depthCache.has(file);
+export function hasCachedAnalysis(file: File): boolean {
+  return analysisCache.has(file);
 }
