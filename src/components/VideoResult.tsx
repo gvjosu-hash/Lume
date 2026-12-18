@@ -26,14 +26,15 @@ export function VideoResult({ src, format, engine, onDownload, onRegenerate, onB
           controls
         />
         </div>
-        {engine && (
-          <div className="pointer-events-none absolute top-4 left-4 flex items-center gap-1.5 rounded-md bg-canvas/80 px-2 py-1 text-[11px] text-muted backdrop-blur-sm sm:top-5 sm:left-5">
-            <span className={['h-1.5 w-1.5 rounded-full', engine.mode === 'ai-depth' ? 'bg-sage' : 'bg-muted'].join(' ')} />
-            {engine.label}
-            <span className="hidden text-muted/70 sm:inline">· {engine.effects.join(', ')}</span>
-          </div>
-        )}
       </div>
+      {engine && (
+        <div className="flex items-center gap-1.5 truncate px-4 pb-2 text-[11px] text-muted">
+          <span className={['h-1.5 w-1.5 shrink-0 rounded-full', engine.mode === 'ai-depth' ? 'bg-sage' : 'bg-muted'].join(' ')} />
+          <span className="truncate">
+            {engine.label} <span className="text-muted/70">· {engine.effects.join(', ')}</span>
+          </span>
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2.5 sm:px-4">
         <button
           type="button"

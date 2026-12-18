@@ -75,9 +75,12 @@ async function estimate(id: number, device: AiDevice, blob: Blob, maxSide: numbe
     image = await image.resize(Math.round(image.width * scale), Math.round(image.height * scale));
   }
   const output = await model(image);
-  const depth = (Array.isArray(output) ? output[0] : output).depth as RawImage;
-  const data = new Uint8Array(depth.data as Uint8Array);
-  post({ type: 'depth', id, data, width: depth.width, height: depth.height }, [data.buffer]);
+  // Profundidad en coma flotante (no los 256 niveles de la imagen de 8 bits):
+  // evita escalones que, con la cámara en movimiento, se ven como ondas.
+  const prediction = (Array.isArray(output) ? output[0] : output).predicted_depth;
+  const [height, width] = prediction.dims.slice(-2);
+  const data = Float32Array.from(prediction.data as Float32Array);
+  post({ type: 'depth', id, data, width, height }, [data.buffer]);
 }
 
 self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {

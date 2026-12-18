@@ -42,6 +42,16 @@ src/
    volumen, órbita, travelling, ondulación por viento en siluetas, respiración del primer plano y grado de luz.
 3. **Codificación** — `MediaRecorder` graba el lienzo a WebM (MP4 en Safari).
 
+### Qué puede y qué no puede hacer
+
+Lume da vida a la foto moviendo una cámara virtual en 3D (acercar, alejar, órbita, travelling) y con
+efectos sutiles (viento en siluetas, respiración, luz cálida). **No es un modelo de video generativo**:
+no puede hacer que una persona realice acciones ("guardar el teléfono", "caminar", "saludar"). La barra
+de prompt muestra en vivo qué se aplicará y avisa cuando se pide una acción.
+
+Los modelos que sí generan acciones (Wan 2.2, LTX-Video, HunyuanVideo) necesitan varios GB y una GPU
+dedicada; hoy no pueden ejecutarse en un navegador ni en un teléfono.
+
 ### Privacidad y descarga única
 
 - Los pesos del modelo se descargan **una sola vez** desde Hugging Face y se guardan en la Cache Storage

@@ -7,5 +7,5 @@ export type WorkerRequest =
 export type WorkerResponse =
   | { type: 'download'; loaded: number; total: number }
   | { type: 'ready'; device: AiDevice }
-  | { type: 'depth'; id: number; data: Uint8Array; width: number; height: number }
+  | { type: 'depth'; id: number; data: Float32Array; width: number; height: number }
   | { type: 'error'; id?: number; message: string };

@@ -1,4 +1,6 @@
+import { useMemo } from 'react';
 import { AlertCircle, X } from 'lucide-react';
+import { planMotion } from './services/render/motionPlan';
 import { Header } from './components/Header';
 import { Dropzone } from './components/Dropzone';
 import { ImageStage } from './components/ImageStage';
@@ -11,6 +13,7 @@ export default function App() {
   const { phase, file, imageUrl, video, error } = studio;
   const busy = phase === 'processing';
   const canSubmit = !!file && studio.prompt.trim().length > 0 && !busy;
+  const plan = useMemo(() => (studio.prompt.trim() ? planMotion(studio.prompt) : null), [studio.prompt]);
 
   return (
     <div className="flex h-svh flex-col">
@@ -67,6 +70,7 @@ export default function App() {
             canSubmit={canSubmit}
             busy={busy}
             hasImage={!!file}
+            plan={plan}
           />
         </div>
       </main>

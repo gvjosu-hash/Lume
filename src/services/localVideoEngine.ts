@@ -21,7 +21,7 @@ import { estimateDepth, hasCachedDepth, loadDepthModel, modelStatusStore, type D
 import { DEPTH_MODEL_LABEL, type AiDevice } from './ai/modelConfig';
 import { FlatRenderer } from './render/flatRenderer';
 import { planMotion, sampleMotion } from './render/motionPlan';
-import { ParallaxRenderer, prepareDepth } from './render/parallaxRenderer';
+import { ParallaxRenderer, depthPercentile, prepareDepth } from './render/parallaxRenderer';
 
 export type ProgressCallback = (progress: number, status: string) => void;
 
@@ -98,19 +98,6 @@ export function pickRecorderMime(): string | null {
 /** Extensión de archivo recomendada para un tipo MIME de video. */
 export function extensionForMime(mime: string): 'mp4' | 'webm' {
   return mime.includes('mp4') ? 'mp4' : 'webm';
-}
-
-/** Percentil de un mapa de profundidad de 8 bits, normalizado 0..1. */
-function depthPercentile(depth: DepthMap, q: number): number {
-  const hist = new Uint32Array(256);
-  for (let i = 0; i < depth.data.length; i++) hist[depth.data[i]]++;
-  const target = depth.data.length * q;
-  let acc = 0;
-  for (let v = 0; v < 256; v++) {
-    acc += hist[v];
-    if (acc >= target) return v / 255;
-  }
-  return 0.5;
 }
 
 /** Progreso "asintótico" mientras se espera una tarea sin progreso real. */

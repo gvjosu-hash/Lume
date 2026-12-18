@@ -1,5 +1,6 @@
 import { useEffect, useRef, type FormEvent, type KeyboardEvent } from 'react';
-import { Sparkles } from 'lucide-react';
+import { Info, Sparkles, Wand2 } from 'lucide-react';
+import type { MotionPlan } from '../services/render/motionPlan';
 
 const SUGGESTIONS = [
   { label: 'Zoom lento', prompt: 'La cámara se acerca lentamente hacia el sujeto, con un movimiento suave y cinematográfico' },
@@ -17,9 +18,11 @@ interface PromptBarProps {
   canSubmit: boolean;
   busy: boolean;
   hasImage: boolean;
+  /** Cómo interpretará el motor el prompt actual (null si está vacío). */
+  plan: MotionPlan | null;
 }
 
-export function PromptBar({ value, onChange, onSubmit, canSubmit, busy, hasImage }: PromptBarProps) {
+export function PromptBar({ value, onChange, onSubmit, canSubmit, busy, hasImage, plan }: PromptBarProps) {
   const ref = useRef<HTMLTextAreaElement>(null);
 
   // Auto-crecimiento: una línea por defecto, crece hasta un máximo discreto.
@@ -106,6 +109,27 @@ export function PromptBar({ value, onChange, onSubmit, canSubmit, busy, hasImage
         ))}
         {hint && <span className="ml-auto hidden text-xs text-muted/70 md:inline">{hint}</span>}
       </div>
+
+      {plan && (
+        <div className="mt-2 space-y-1.5 px-1 text-xs" aria-live="polite">
+          <p className="flex items-center gap-1.5 text-muted">
+            <Wand2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+            <span>
+              Se aplicará: <span className="text-ink/90">{plan.summary.join(' · ')}</span>
+            </span>
+          </p>
+          {plan.unsupported.length > 0 && (
+            <p className="flex animate-fade-in items-start gap-1.5 rounded-lg border border-amber/25 bg-amber/[0.06] px-2.5 py-2 leading-relaxed text-ink/90">
+              <Info className="mt-px h-3.5 w-3.5 shrink-0 text-amber" strokeWidth={1.75} />
+              <span>
+                Lume no puede hacer que alguien realice acciones como{' '}
+                <strong className="font-medium text-amber">«{plan.unsupported.slice(0, 2).join('», «')}»</strong>. Da vida a la foto
+                con movimientos de cámara 3D, viento, respiración y luz.
+              </span>
+            </p>
+          )}
+        </div>
+      )}
     </form>
   );
 }

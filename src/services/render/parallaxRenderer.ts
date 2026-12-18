@@ -125,39 +125,80 @@ void main() {
 
 /* ---------------------- preprocesado del mapa de profundidad ---------------------- */
 
-/** Filtro separable (max o media) sobre un mapa de 8 bits. */
-function filter1D(src: Uint8Array, w: number, h: number, r: number, horizontal: boolean, mode: 'max' | 'mean') {
-  const out = new Uint8Array(src.length);
+/** Máximo (dilatación) separable con ventana deslizante simple. */
+function maxFilter(src: Float32Array, w: number, h: number, r: number): Float32Array {
+  const tmp = new Float32Array(src.length);
+  const out = new Float32Array(src.length);
   for (let y = 0; y < h; y++) {
+    const row = y * w;
     for (let x = 0; x < w; x++) {
-      let acc = 0;
-      let n = 0;
-      for (let k = -r; k <= r; k++) {
-        const xx = horizontal ? Math.min(w - 1, Math.max(0, x + k)) : x;
-        const yy = horizontal ? y : Math.min(h - 1, Math.max(0, y + k));
-        const v = src[yy * w + xx];
-        if (mode === 'max') acc = v > acc ? v : acc;
-        else acc += v;
-        n++;
-      }
-      out[y * w + x] = mode === 'max' ? acc : Math.round(acc / n);
+      let m = -Infinity;
+      for (let k = Math.max(0, x - r), e = Math.min(w - 1, x + r); k <= e; k++) m = Math.max(m, src[row + k]);
+      tmp[row + x] = m;
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    for (let y = 0; y < h; y++) {
+      let m = -Infinity;
+      for (let k = Math.max(0, y - r), e = Math.min(h - 1, y + r); k <= e; k++) m = Math.max(m, tmp[k * w + x]);
+      out[y * w + x] = m;
     }
   }
   return out;
 }
 
+/** Desenfoque de caja O(n) por ejes; tres pasadas ≈ gaussiano. */
+function boxBlur(src: Float32Array, w: number, h: number, r: number): Float32Array {
+  const tmp = new Float32Array(src.length);
+  const out = new Float32Array(src.length);
+  const pass = (from: Float32Array, to: Float32Array, len: number, lines: number, idx: (line: number, i: number) => number) => {
+    for (let l = 0; l < lines; l++) {
+      let acc = 0;
+      for (let k = -r; k <= r; k++) acc += from[idx(l, Math.min(len - 1, Math.max(0, k)))];
+      for (let i = 0; i < len; i++) {
+        to[idx(l, i)] = acc / (2 * r + 1);
+        acc += from[idx(l, Math.min(len - 1, i + r + 1))] - from[idx(l, Math.max(0, i - r))];
+      }
+    }
+  };
+  pass(src, tmp, w, h, (y, x) => y * w + x);
+  pass(tmp, out, h, w, (x, y) => y * w + x);
+  return out;
+}
+
+function percentiles(data: Float32Array, qs: number[]): number[] {
+  const step = Math.max(1, Math.floor(data.length / 20000));
+  const sample: number[] = [];
+  for (let i = 0; i < data.length; i += step) sample.push(data[i]);
+  sample.sort((a, b) => a - b);
+  return qs.map((q) => sample[Math.min(sample.length - 1, Math.floor(q * sample.length))]);
+}
+
 /**
- * Dilata ligeramente el primer plano (evita halos del fondo pegados a la
- * silueta) y suaviza el mapa para que el paralaje no "rompa" texturas.
+ * Prepara el mapa para el render:
+ *  1. Normaliza con percentiles (ignora valores extremos) a 0..1.
+ *  2. Dilata un poco el primer plano: la silueta arrastra un borde de fondo
+ *     en lugar de "romperse" contra él.
+ *  3. Suaviza fuerte (≈ gaussiano): elimina el ruido de texturas finas
+ *     (brillos, pelo) que con la cámara en movimiento se ve como arrugas.
  */
 export function prepareDepth(depth: DepthMap): DepthMap {
   const { width: w, height: h } = depth;
-  const r = Math.max(1, Math.round(Math.max(w, h) / 384));
-  let d = filter1D(depth.data, w, h, r, true, 'max');
-  d = filter1D(d, w, h, r, false, 'max');
-  d = filter1D(d, w, h, r + 1, true, 'mean');
-  d = filter1D(d, w, h, r + 1, false, 'mean');
+  const [lo, hi] = percentiles(depth.data, [0.02, 0.98]);
+  const range = Math.max(1e-6, hi - lo);
+  let d: Float32Array = new Float32Array(depth.data.length);
+  for (let i = 0; i < d.length; i++) d[i] = Math.min(1, Math.max(0, (depth.data[i] - lo) / range));
+
+  const size = Math.max(w, h);
+  d = maxFilter(d, w, h, Math.max(1, Math.round(size / 160)));
+  const r = Math.max(2, Math.round(size / 90));
+  for (let i = 0; i < 3; i++) d = boxBlur(d, w, h, r);
   return { data: d, width: w, height: h };
+}
+
+/** Percentil de un mapa ya normalizado (0..1). */
+export function depthPercentile(depth: DepthMap, q: number): number {
+  return percentiles(depth.data, [q])[0];
 }
 
 /* ------------------------------------ renderer ------------------------------------ */
@@ -208,7 +249,8 @@ export class ParallaxRenderer {
     // Profundidad
     gl.activeTexture(gl.TEXTURE1);
     this.textures.push(this.createTexture());
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, depth.width, depth.height, 0, gl.RED, gl.UNSIGNED_BYTE, depth.data);
+    // R16F: profundidad continua (filtrable en WebGL2), sin escalones de 8 bits.
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, depth.width, depth.height, 0, gl.RED, gl.FLOAT, depth.data);
     gl.uniform1i(this.uniforms.uDepth, 1);
     gl.uniform2f(this.uniforms.uDepthTexel, 1 / depth.width, 1 / depth.height);
 

@@ -16,6 +16,8 @@ export interface MotionPlan {
   warmth: number;
   /** Descripción corta para la interfaz. */
   summary: string[];
+  /** Acciones pedidas que este motor no puede generar (p. ej. "guardar"). */
+  unsupported: string[];
 }
 
 /**
@@ -34,26 +36,27 @@ export function planMotion(prompt: string): MotionPlan {
     .replace(/[\u0300-\u036f]/g, '');
 
   const plan: MotionPlan = {
-    zoom: [1.04, 1.1],
-    dolly: [0, 0.18],
-    shiftFrom: [-0.02, 0],
-    shiftTo: [0.02, -0.01],
+    zoom: [1.03, 1.08],
+    dolly: [0, 0.1],
+    shiftFrom: [-0.012, 0],
+    shiftTo: [0.012, -0.006],
     orbit: 0,
     wind: 0,
     breathe: 0,
     warmth: 0.1,
     summary: [],
+    unsupported: findActions(p),
   };
 
   const slow = has(p, ['lent', 'suave', 'slow', 'sutil']);
 
   if (has(p, ['aleja', 'zoom out', 'retrocede', 'abre el plano', 'pull back'])) {
-    plan.zoom = [1.18, 1.04];
-    plan.dolly = [0.28, 0];
+    plan.zoom = [1.15, 1.03];
+    plan.dolly = [0.18, 0];
     plan.summary.push('alejamiento');
   } else if (has(p, ['acerca', 'zoom', 'acercamiento', 'push in', 'avanza', 'close'])) {
-    plan.zoom = [1.03, slow ? 1.12 : 1.18];
-    plan.dolly = [0, slow ? 0.22 : 0.3];
+    plan.zoom = [1.03, slow ? 1.1 : 1.15];
+    plan.dolly = [0, slow ? 0.14 : 0.2];
     plan.summary.push('acercamiento 3D');
   }
 
@@ -64,27 +67,27 @@ export function planMotion(prompt: string): MotionPlan {
   if (has(p, ['arriba', 'sube', 'up'])) sy = 1;
   if (has(p, ['abajo', 'baja', 'down'])) sy = -1;
   if (sx || sy) {
-    const a = slow ? 0.035 : 0.05;
+    const a = slow ? 0.022 : 0.032;
     plan.shiftFrom = [-sx * a, -sy * a * 0.7];
     plan.shiftTo = [sx * a, sy * a * 0.7];
     plan.summary.push('travelling');
   } else if (has(p, ['paneo', 'pan', 'travelling', 'recorre', 'lateral'])) {
-    plan.shiftFrom = [-0.05, 0];
-    plan.shiftTo = [0.05, 0];
+    plan.shiftFrom = [-0.032, 0];
+    plan.shiftTo = [0.032, 0];
     plan.summary.push('travelling');
   }
 
   if (has(p, ['orbita', 'gira', 'rodea', 'alrededor', 'orbit', '3d', 'parallax', 'paralaje'])) {
-    plan.orbit = 0.04;
+    plan.orbit = 0.026;
     plan.summary.push('órbita');
   }
 
   if (has(p, ['viento', 'brisa', 'cabello', 'pelo', 'hojas', 'wind', 'hair', 'ondea', 'agua'])) {
-    plan.wind = 0.0022;
+    plan.wind = 0.0016;
     plan.summary.push('viento');
   }
   if (has(p, ['sonri', 'respira', 'parpade', 'smile', 'vivo', 'breath'])) {
-    plan.breathe = 0.012;
+    plan.breathe = 0.008;
     plan.summary.push('respiración');
   }
   if (has(p, ['atardecer', 'calido', 'dorad', 'sunset', 'golden', 'vela', 'fuego'])) {
@@ -94,6 +97,39 @@ export function planMotion(prompt: string): MotionPlan {
 
   if (plan.summary.length === 0) plan.summary.push('movimiento de cámara 3D');
   return plan;
+}
+
+/**
+ * Verbos de acción de personas u objetos. Este motor anima la cámara y la
+ * escena, pero no puede hacer que alguien actúe: se avisa en la interfaz.
+ */
+const ACTION_STEMS: Array<[string, string]> = [
+  ['guard', 'guardar'], ['saca', 'sacar'], ['agarr', 'agarrar'], ['levant', 'levantar'], ['tome', 'tomar'],
+  ['toma el', 'tomar'], ['toma la', 'tomar'], ['sostien', 'sostener'], ['camin', 'caminar'], ['corre', 'correr'],
+  ['bail', 'bailar'], ['salt', 'saltar'], ['salud', 'saludar'], ['abraz', 'abrazar'], ['besa', 'besar'],
+  ['comer$', 'comer'], ['come$', 'comer'], ['comiendo', 'comer'], ['beb', 'beber'], ['escrib', 'escribir'],
+  ['lanz', 'lanzar'], ['tira', 'tirar'], ['mete', 'meter'], ['quita', 'quitar'], ['pone', 'poner'],
+  ['habl', 'hablar'], ['canta', 'cantar'], ['llor', 'llorar'], ['aplaud', 'aplaudir'], ['senal', 'señalar'],
+  ['apunt', 'apuntar'], ['transform', 'transformar'], ['convier', 'convertir'], ['aparec', 'aparecer'],
+  ['desaparec', 'desaparecer'], ['voltea', 'voltear'], ['se sienta', 'sentarse'], ['se levanta', 'levantarse'],
+  ['mueve la mano', 'mover la mano'], ['mueve el brazo', 'mover el brazo'], ['gira la cabeza', 'girar la cabeza'],
+  ['abre los ojos', 'abrir los ojos'], ['cierra los ojos', 'cerrar los ojos'], ['cambia de', 'cambiar'],
+  ['walk', 'walk'], ['run', 'run'], ['danc', 'dance'], ['wave', 'wave'], ['pick', 'pick up'],
+  ['take', 'take'], ['jump', 'jump'], ['put', 'put'], ['hold', 'hold'], ['eat', 'eat'], ['drink', 'drink'],
+];
+
+function findActions(p: string): string[] {
+  const words = p.split(/[^a-z0-9]+/);
+  const found = new Set<string>();
+  for (const [stem, label] of ACTION_STEMS) {
+    const hit = stem.includes(' ')
+      ? p.includes(stem)
+      : stem.endsWith('$')
+        ? words.includes(stem.slice(0, -1))
+        : words.some((w) => w.startsWith(stem));
+    if (hit) found.add(label);
+  }
+  return [...found];
 }
 
 export const easeInOut = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);

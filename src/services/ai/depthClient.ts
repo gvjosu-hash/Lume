@@ -7,7 +7,8 @@ import { DEPTH_VARIANTS, MODEL_CACHE_NAME, modelFileUrl, type AiDevice } from '.
 import type { WorkerRequest, WorkerResponse } from './protocol';
 
 export interface DepthMap {
-  data: Uint8Array; // 0 = lejos, 255 = cerca
+  /** Profundidad relativa en coma flotante: mayor = más cerca. */
+  data: Float32Array;
   width: number;
   height: number;
 }
@@ -25,7 +26,8 @@ export interface ModelStatus {
   error?: string;
 }
 
-const DEPTH_INPUT_MAX_SIDE = 1024;
+// El modelo trabaja a ~518 px; reducir antes acelera el preprocesado en móviles.
+const DEPTH_INPUT_MAX_SIDE = 640;
 
 /* ---------------------------- store de estado ---------------------------- */
 
