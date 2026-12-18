@@ -27,6 +27,7 @@ export default function App() {
             <VideoResult
               src={video.url}
               format={video.format}
+              engine={video.engine}
               onDownload={studio.download}
               onRegenerate={studio.generate}
               onBack={studio.backToPhoto}

@@ -10,7 +10,8 @@ export function PrivacyBadge() {
           <span className="absolute inset-0 rounded-full bg-sage opacity-40 motion-safe:animate-ping [animation-duration:2.4s]" />
           <span className="relative h-2 w-2 rounded-full bg-sage" />
         </span>
-        Local • Offline
+        <span className="hidden min-[400px]:inline">Local • Offline</span>
+        <span className="min-[400px]:hidden">Local</span>
       </button>
       <div
         id="privacy-tooltip"

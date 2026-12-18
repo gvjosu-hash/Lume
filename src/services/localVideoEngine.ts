@@ -1,20 +1,36 @@
 /**
  * Lume · Local Video Engine
  * ---------------------------------------------------------------------------
- * Motor de generación 100 % local. Todo ocurre en el navegador: la foto nunca
- * sale del equipo y el resultado es un Blob servido con `URL.createObjectURL`.
+ * Motor de generación 100 % local. La foto nunca sale del equipo y el
+ * resultado es un Blob servido con `URL.createObjectURL`.
  *
- * Implementación actual (mock): interpreta el prompt con palabras clave,
- * anima la foto en un <canvas> (zoom, paneo, balanceo, "respiración") y graba
- * el lienzo con `MediaRecorder` para producir un video real (WebM / MP4).
+ * Pipeline:
+ *   1. IA local — Depth Anything V2 (ONNX, WebGPU o WASM en un Web Worker)
+ *      estima la profundidad de la foto. El modelo se descarga una sola vez
+ *      desde Hugging Face y queda en la caché del navegador.
+ *   2. Render 3D — un shader WebGL2 mueve una cámara virtual sobre la foto
+ *      con paralaje y oclusión reales según el prompt (acercar, órbita,
+ *      travelling, viento…).
+ *   3. Codificación — `MediaRecorder` graba el lienzo a WebM / MP4.
  *
- * Para conectar un motor real (WebGPU / ONNX Runtime Web / WebAssembly) basta
- * con reemplazar el cuerpo de `generateLocalVideo` respetando su firma:
- * recibe el archivo, el prompt y un callback de progreso, y resuelve con una
- * URL local (blob:) del video generado.
+ * Si WebGL2 o el modelo no están disponibles, se usa un render 2D de respaldo.
+ * Para conectar un modelo generativo (p. ej. image-to-video) basta con
+ * reemplazar el cuerpo de `generateLocalVideo` respetando su firma.
  */
+import { estimateDepth, hasCachedDepth, loadDepthModel, modelStatusStore, type DepthMap } from './ai/depthClient';
+import { DEPTH_MODEL_LABEL, type AiDevice } from './ai/modelConfig';
+import { FlatRenderer } from './render/flatRenderer';
+import { planMotion, sampleMotion } from './render/motionPlan';
+import { ParallaxRenderer, prepareDepth } from './render/parallaxRenderer';
 
 export type ProgressCallback = (progress: number, status: string) => void;
+
+export interface EngineInfo {
+  mode: 'ai-depth' | 'basic';
+  device?: AiDevice;
+  label: string;
+  effects: string[];
+}
 
 export interface GenerateOptions {
   /** Permite cancelar la generación en curso. */
@@ -23,114 +39,47 @@ export interface GenerateOptions {
   durationMs?: number;
   /** Fotogramas por segundo del clip. */
   fps?: number;
+  /** Desactiva la IA y fuerza el modo básico 2D. */
+  disableAi?: boolean;
+  /** Informa qué motor se usó finalmente. */
+  onEngine?: (info: EngineInfo) => void;
 }
 
-const DEFAULT_DURATION_MS = 3200;
+const DEFAULT_DURATION_MS = 4000;
 const DEFAULT_FPS = 30;
 const MAX_LONG_SIDE = 1280;
-const PREPARE_SHARE = 0.12; // parte de la barra dedicada a la preparación
-const FINALIZE_SHARE = 0.04; // parte de la barra dedicada al empaquetado
 
 const STATUS = {
   read: 'Leyendo la foto en memoria local…',
-  analyze: 'Interpretando la escena…',
+  depth: 'Analizando profundidad con IA local…',
   prepare: 'Preparando fotogramas localmente…',
-  motion: 'Aplicando movimiento…',
+  motion: 'Aplicando movimiento 3D…',
   light: 'Ajustando luz y detalle…',
   encode: 'Codificando video en tu navegador…',
   done: 'Listo',
 } as const;
 
 /* ------------------------------------------------------------------------ */
-/* Interpretación del prompt                                                */
-/* ------------------------------------------------------------------------ */
-
-interface MotionPlan {
-  zoomFrom: number;
-  zoomTo: number;
-  panX: number; // desplazamiento horizontal total (fracción del ancho)
-  panY: number; // desplazamiento vertical total (fracción del alto)
-  sway: number; // amplitud de balanceo (radianes) — viento
-  breathe: number; // amplitud de "respiración" (escala) — gesto sutil
-  warmth: number; // 0..1 calidez de la luz
-}
-
-const has = (text: string, words: string[]) => words.some((w) => text.includes(w));
-
-export function planMotion(prompt: string): MotionPlan {
-  const p = prompt
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-
-  const plan: MotionPlan = {
-    zoomFrom: 1.0,
-    zoomTo: 1.08,
-    panX: 0,
-    panY: 0,
-    sway: 0,
-    breathe: 0,
-    warmth: 0.15,
-  };
-
-  if (has(p, ['aleja', 'alejar', 'zoom out', 'retrocede', 'abre el plano'])) {
-    plan.zoomFrom = 1.18;
-    plan.zoomTo = 1.0;
-  } else if (has(p, ['acerca', 'zoom', 'acercamiento', 'push in', 'close'])) {
-    plan.zoomFrom = 1.0;
-    plan.zoomTo = has(p, ['lent', 'suave', 'slow']) ? 1.14 : 1.22;
-  }
-
-  if (has(p, ['izquierda', 'left'])) plan.panX = 0.06;
-  if (has(p, ['derecha', 'right'])) plan.panX = -0.06;
-  if (has(p, ['arriba', 'sube', 'up'])) plan.panY = 0.05;
-  if (has(p, ['abajo', 'baja', 'down'])) plan.panY = -0.05;
-  if (has(p, ['paneo', 'pan', 'travelling', 'recorre']) && plan.panX === 0) plan.panX = -0.06;
-  if (plan.panX !== 0 || plan.panY !== 0) plan.zoomTo = Math.max(plan.zoomTo, 1.14);
-
-  if (has(p, ['viento', 'brisa', 'cabello', 'pelo', 'hojas', 'wind', 'hair', 'ondea'])) {
-    plan.sway = 0.006;
-  }
-  if (has(p, ['sonri', 'respira', 'parpade', 'sutil', 'smile', 'vivo'])) {
-    plan.breathe = 0.008;
-  }
-  if (has(p, ['atardecer', 'calido', 'dorad', 'sunset', 'golden', 'vela', 'fuego'])) {
-    plan.warmth = 0.45;
-  }
-
-  return plan;
-}
-
-/* ------------------------------------------------------------------------ */
 /* Utilidades                                                                */
 /* ------------------------------------------------------------------------ */
 
 const clamp01 = (n: number) => Math.min(1, Math.max(0, n));
-const easeInOut = (t: number) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const mb = (bytes: number) => (bytes / 1_048_576).toFixed(0);
 
 function throwIfAborted(signal?: AbortSignal) {
   if (signal?.aborted) throw new DOMException('Generación cancelada', 'AbortError');
 }
 
-async function loadImage(file: File): Promise<ImageBitmap | HTMLImageElement> {
-  if ('createImageBitmap' in window) {
-    try {
-      return await createImageBitmap(file);
-    } catch {
-      /* fallback abajo */
-    }
-  }
-  const url = URL.createObjectURL(file);
-  try {
-    const img = new Image();
-    img.decoding = 'async';
-    img.src = url;
-    await img.decode();
-    return img;
-  } finally {
-    URL.revokeObjectURL(url);
-  }
+const isAbort = (err: unknown) => err instanceof DOMException && err.name === 'AbortError';
+
+async function loadImage(file: File, maxSide: number): Promise<ImageBitmap> {
+  const probe = await createImageBitmap(file);
+  const ratio = Math.min(1, maxSide / Math.max(probe.width, probe.height));
+  if (ratio === 1) return probe;
+  const w = Math.round(probe.width * ratio);
+  const h = Math.round(probe.height * ratio);
+  probe.close();
+  return createImageBitmap(file, { resizeWidth: w, resizeHeight: h, resizeQuality: 'high' });
 }
 
 const MIME_CANDIDATES = [
@@ -146,63 +95,76 @@ export function pickRecorderMime(): string | null {
   return MIME_CANDIDATES.find((m) => MediaRecorder.isTypeSupported(m)) ?? null;
 }
 
-export function isLocalEngineSupported(): boolean {
-  const canvas = document.createElement('canvas');
-  return pickRecorderMime() !== null && typeof canvas.captureStream === 'function';
-}
-
 /** Extensión de archivo recomendada para un tipo MIME de video. */
 export function extensionForMime(mime: string): 'mp4' | 'webm' {
   return mime.includes('mp4') ? 'mp4' : 'webm';
 }
 
-/* ------------------------------------------------------------------------ */
-/* Render de un fotograma                                                    */
-/* ------------------------------------------------------------------------ */
-
-function drawFrame(
-  ctx: CanvasRenderingContext2D,
-  source: CanvasImageSource,
-  w: number,
-  h: number,
-  plan: MotionPlan,
-  t: number, // 0..1
-) {
-  const e = easeInOut(t);
-  const time = t * Math.PI * 2;
-
-  const breathe = plan.breathe * Math.sin(time * 1.5);
-  const scale = plan.zoomFrom + (plan.zoomTo - plan.zoomFrom) * e + breathe;
-  const rot = plan.sway * Math.sin(time * 2) + plan.sway * 0.4 * Math.sin(time * 5.3);
-  const dx = plan.panX * w * (e - 0.5) + plan.sway * w * 0.6 * Math.sin(time * 2.4);
-  const dy = plan.panY * h * (e - 0.5);
-
-  ctx.save();
-  ctx.fillStyle = '#0F0F11';
-  ctx.fillRect(0, 0, w, h);
-  ctx.translate(w / 2 + dx, h / 2 + dy);
-  ctx.rotate(rot);
-  // margen extra para que el balanceo nunca deje bordes vacíos
-  const cover = scale * (1 + plan.sway * 4);
-  ctx.scale(cover, cover);
-  ctx.drawImage(source, -w / 2, -h / 2, w, h);
-  ctx.restore();
-
-  // Grado de luz cálido y viñeta suave (mate, sin brillos).
-  if (plan.warmth > 0) {
-    ctx.save();
-    ctx.globalCompositeOperation = 'soft-light';
-    ctx.globalAlpha = plan.warmth * (0.6 + 0.4 * e);
-    ctx.fillStyle = '#E5A93B';
-    ctx.fillRect(0, 0, w, h);
-    ctx.restore();
+/** Percentil de un mapa de profundidad de 8 bits, normalizado 0..1. */
+function depthPercentile(depth: DepthMap, q: number): number {
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < depth.data.length; i++) hist[depth.data[i]]++;
+  const target = depth.data.length * q;
+  let acc = 0;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (acc >= target) return v / 255;
   }
+  return 0.5;
+}
 
-  const vignette = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.35, w / 2, h / 2, Math.max(w, h) * 0.75);
-  vignette.addColorStop(0, 'rgba(15,15,17,0)');
-  vignette.addColorStop(1, 'rgba(15,15,17,0.35)');
-  ctx.fillStyle = vignette;
-  ctx.fillRect(0, 0, w, h);
+/** Progreso "asintótico" mientras se espera una tarea sin progreso real. */
+function creep(from: number, to: number, onTick: (p: number) => void, expectedMs: number) {
+  const start = performance.now();
+  const id = setInterval(() => {
+    const k = 1 - Math.exp(-(performance.now() - start) / expectedMs);
+    onTick(from + (to - from) * k * 0.95);
+  }, 80);
+  return () => clearInterval(id);
+}
+
+/* ------------------------------------------------------------------------ */
+/* IA: profundidad                                                           */
+/* ------------------------------------------------------------------------ */
+
+async function computeDepth(
+  file: File,
+  report: (p: number, status: string) => void,
+  signal?: AbortSignal,
+): Promise<{ depth: DepthMap; device: AiDevice }> {
+  const needsLoad = modelStatusStore.getSnapshot().phase !== 'ready';
+  const alreadyDepth = hasCachedDepth(file);
+
+  // Reparto de la barra: descarga (si hace falta) + inferencia.
+  let device: AiDevice;
+  if (needsLoad) {
+    const cached = modelStatusStore.getSnapshot().cached;
+    report(0, cached ? 'Cargando modelo de IA desde la caché…' : 'Descargando modelo de IA (solo la primera vez)…');
+    device = await loadDepthModel((loaded, total) => {
+      if (signal?.aborted || total === 0) return;
+      const frac = loaded / total;
+      const label = modelStatusStore.getSnapshot().cached
+        ? 'Cargando modelo de IA desde la caché…'
+        : frac >= 1
+          ? 'Inicializando modelo de IA…'
+          : `Descargando modelo de IA (solo la primera vez)… ${mb(loaded)} / ${mb(total)} MB`;
+      report(0.75 * frac, label);
+    });
+  } else {
+    device = modelStatusStore.getSnapshot().device ?? 'wasm';
+  }
+  throwIfAborted(signal);
+
+  const base = needsLoad ? 0.75 : 0;
+  report(base, STATUS.depth);
+  const stop = alreadyDepth ? () => undefined : creep(base, 1, (p) => report(p, STATUS.depth), device === 'webgpu' ? 900 : 2500);
+  try {
+    const depth = await estimateDepth(file);
+    throwIfAborted(signal);
+    return { depth, device };
+  } finally {
+    stop();
+  }
 }
 
 /* ------------------------------------------------------------------------ */
@@ -220,43 +182,57 @@ export async function generateLocalVideo(
   onProgress: ProgressCallback,
   options: GenerateOptions = {},
 ): Promise<string> {
-  const { signal, durationMs = DEFAULT_DURATION_MS, fps = DEFAULT_FPS } = options;
+  const { signal, durationMs = DEFAULT_DURATION_MS, fps = DEFAULT_FPS, disableAi = false, onEngine } = options;
   const mime = pickRecorderMime();
-
   if (!mime || typeof HTMLCanvasElement.prototype.captureStream !== 'function') {
     throw new Error('Este navegador no permite grabar video localmente (MediaRecorder no disponible).');
   }
 
-  // 1 · Preparación -------------------------------------------------------
+  // 1 · Foto --------------------------------------------------------------
   onProgress(0, STATUS.read);
-  const source = await loadImage(imageFile);
+  const image = await loadImage(imageFile, MAX_LONG_SIDE);
   throwIfAborted(signal);
-  onProgress(PREPARE_SHARE * 0.4, STATUS.analyze);
   const plan = planMotion(prompt);
-  await sleep(180);
-  throwIfAborted(signal);
 
-  const ratio = Math.min(1, MAX_LONG_SIDE / Math.max(source.width, source.height));
   // Los códecs requieren dimensiones pares.
-  const w = Math.max(2, Math.round((source.width * ratio) / 2) * 2);
-  const h = Math.max(2, Math.round((source.height * ratio) / 2) * 2);
-
+  const w = Math.max(2, Math.floor(image.width / 2) * 2);
+  const h = Math.max(2, Math.floor(image.height / 2) * 2);
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
-  const ctx = canvas.getContext('2d', { alpha: false });
-  if (!ctx) throw new Error('No se pudo crear el contexto de dibujo.');
-  ctx.imageSmoothingQuality = 'high';
 
-  drawFrame(ctx, source, w, h, plan, 0);
-  onProgress(PREPARE_SHARE, STATUS.prepare);
+  // 2 · IA (profundidad) — ocupa el primer tramo de la barra --------------
+  const aiShare = 0.4;
+  let renderer: ParallaxRenderer | FlatRenderer | null = null;
+  let focus = 0.35;
+  let info: EngineInfo = { mode: 'basic', label: 'Modo básico 2D', effects: plan.summary };
 
-  // 2 · Render + grabación ------------------------------------------------
+  if (!disableAi && ParallaxRenderer.isSupported()) {
+    try {
+      const { depth, device } = await computeDepth(imageFile, (p, s) => onProgress(p * aiShare, s), signal);
+      const prepared = prepareDepth(depth);
+      focus = depthPercentile(prepared, 0.3);
+      renderer = new ParallaxRenderer(canvas, image, prepared);
+      info = { mode: 'ai-depth', device, label: `${DEPTH_MODEL_LABEL} · ${device === 'webgpu' ? 'WebGPU' : 'CPU'}`, effects: plan.summary };
+    } catch (err) {
+      if (isAbort(err) || signal?.aborted) {
+        image.close();
+        throw err;
+      }
+      console.warn('[lume] IA no disponible, usando modo básico:', err);
+    }
+  }
+  renderer ??= new FlatRenderer(canvas, image);
+  onEngine?.(info);
+
+  const durationSec = durationMs / 1000;
+  const first = sampleMotion(plan, 0, durationSec, focus);
+  renderer.render(first.cam, first.fx);
+  onProgress(aiShare, STATUS.prepare);
+
+  // 3 · Render + grabación ------------------------------------------------
   const stream = canvas.captureStream(fps);
-  const recorder = new MediaRecorder(stream, {
-    mimeType: mime,
-    videoBitsPerSecond: 6_000_000,
-  });
+  const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 8_000_000 });
   const chunks: Blob[] = [];
   recorder.ondataavailable = (ev) => {
     if (ev.data.size > 0) chunks.push(ev.data);
@@ -267,8 +243,9 @@ export async function generateLocalVideo(
   });
 
   recorder.start(250);
-  const renderShare = 1 - PREPARE_SHARE - FINALIZE_SHARE;
+  const renderShare = 0.96 - aiShare;
   const start = performance.now();
+  const active = renderer;
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -279,23 +256,25 @@ export async function generateLocalVideo(
           return;
         }
         const t = clamp01((performance.now() - start) / durationMs);
-        drawFrame(ctx, source, w, h, plan, t);
-        const status = t < 0.35 ? STATUS.prepare : t < 0.8 ? STATUS.motion : STATUS.light;
-        onProgress(PREPARE_SHARE + renderShare * t, status);
+        const { cam, fx } = sampleMotion(plan, t, durationSec, focus);
+        active.render(cam, fx);
+        const status = t < 0.25 ? STATUS.prepare : t < 0.8 ? STATUS.motion : STATUS.light;
+        onProgress(aiShare + renderShare * t, status);
         if (t >= 1) resolve();
         // setTimeout en lugar de rAF: sigue avanzando si la pestaña pierde el foco.
         else setTimeout(tick, frameInterval);
       };
       tick();
     });
+    onProgress(0.96, STATUS.encode);
+    if (recorder.state !== 'inactive') recorder.stop();
+    await stopped;
   } finally {
-    onProgress(1 - FINALIZE_SHARE, STATUS.encode);
     if (recorder.state !== 'inactive') recorder.stop();
     stream.getTracks().forEach((track) => track.stop());
-    if ('close' in source) source.close();
+    active.dispose();
+    image.close();
   }
-
-  await stopped;
   throwIfAborted(signal);
 
   const blob = new Blob(chunks, { type: mime.split(';')[0] });

@@ -4,6 +4,7 @@ import { Sparkles } from 'lucide-react';
 const SUGGESTIONS = [
   { label: 'Zoom lento', prompt: 'La cámara se acerca lentamente hacia el sujeto, con un movimiento suave y cinematográfico' },
   { label: 'Movimiento de viento', prompt: 'Una brisa suave mueve el cabello y la ropa mientras la cámara permanece casi quieta' },
+  { label: 'Órbita 3D', prompt: 'La cámara orbita suavemente alrededor del sujeto, revelando la profundidad de la escena' },
   { label: 'Sonrisa sutil', prompt: 'El sujeto esboza una sonrisa sutil y respira con calma, luz cálida de atardecer' },
 ];
 

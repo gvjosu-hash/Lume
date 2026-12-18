@@ -1,14 +1,16 @@
 import { ArrowLeft, Download, RotateCcw } from 'lucide-react';
+import type { EngineInfo } from '../services/localVideoEngine';
 
 interface VideoResultProps {
   src: string;
   format: 'mp4' | 'webm';
+  engine: EngineInfo | null;
   onDownload: () => void;
   onRegenerate: () => void;
   onBack: () => void;
 }
 
-export function VideoResult({ src, format, onDownload, onRegenerate, onBack }: VideoResultProps) {
+export function VideoResult({ src, format, engine, onDownload, onRegenerate, onBack }: VideoResultProps) {
   return (
     <div className="flex h-full w-full animate-fade-in flex-col overflow-hidden rounded-2xl border border-line bg-surface">
       <div className="relative min-h-0 flex-1">
@@ -24,6 +26,13 @@ export function VideoResult({ src, format, onDownload, onRegenerate, onBack }: V
           controls
         />
         </div>
+        {engine && (
+          <div className="pointer-events-none absolute top-4 left-4 flex items-center gap-1.5 rounded-md bg-canvas/80 px-2 py-1 text-[11px] text-muted backdrop-blur-sm sm:top-5 sm:left-5">
+            <span className={['h-1.5 w-1.5 rounded-full', engine.mode === 'ai-depth' ? 'bg-sage' : 'bg-muted'].join(' ')} />
+            {engine.label}
+            <span className="hidden text-muted/70 sm:inline">· {engine.effects.join(', ')}</span>
+          </div>
+        )}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2.5 sm:px-4">
         <button

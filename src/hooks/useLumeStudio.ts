@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { extensionForMime, generateLocalVideo } from '../services/localVideoEngine';
+import { extensionForMime, generateLocalVideo, type EngineInfo } from '../services/localVideoEngine';
 import { baseName, downloadUrl, isAcceptedImage } from '../lib/files';
 
 export type Phase = 'empty' | 'ready' | 'processing' | 'result';
@@ -7,6 +7,7 @@ export type Phase = 'empty' | 'ready' | 'processing' | 'result';
 interface ResultVideo {
   url: string;
   format: 'mp4' | 'webm';
+  engine: EngineInfo | null;
 }
 
 /** Estado del workspace: foto → prompt → progreso → resultado. Todo en memoria local. */
@@ -59,6 +60,7 @@ export function useLumeStudio() {
     setStatus('Iniciando motor local…');
     setPhase('processing');
 
+    let engine: EngineInfo | null = null;
     try {
       const url = await generateLocalVideo(
         file,
@@ -68,14 +70,14 @@ export function useLumeStudio() {
           setProgress(p);
           setStatus(s);
         },
-        { signal: controller.signal },
+        { signal: controller.signal, onEngine: (info) => (engine = info) },
       );
       if (controller.signal.aborted) {
         URL.revokeObjectURL(url);
         return;
       }
       const type = (await fetch(url).then((r) => r.blob())).type;
-      setVideo({ url, format: extensionForMime(type) });
+      setVideo({ url, format: extensionForMime(type), engine });
       setPhase('result');
     } catch (err) {
       if (controller.signal.aborted) return;
